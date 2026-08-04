@@ -3148,6 +3148,80 @@ defmodule Module.Types.ExprTest do
              ) == dynamic()
     end
 
+    test "refines types across or/|| operands" do
+      integer_or_boolean = opt_union(integer(), boolean())
+
+      expected =
+        dynamic(
+          opt_union(
+            tuple([atom([:one]), integer_or_boolean]),
+            tuple([atom([:two]), opt_negation(integer_or_boolean)])
+          )
+        )
+
+      assert typecheck!(
+               [x],
+               cond do
+                 is_integer(x) or is_boolean(x) -> {:one, x}
+                 true -> {:two, x}
+               end
+             ) == expected
+
+      assert typecheck!(
+               [x],
+               cond do
+                 is_integer(x) || is_boolean(x) -> {:one, x}
+                 true -> {:two, x}
+               end
+             ) == expected
+
+      three = opt_union(integer_or_boolean, binary())
+
+      assert typecheck!(
+               [x],
+               cond do
+                 is_integer(x) or is_boolean(x) or is_binary(x) -> {:one, x}
+                 true -> {:two, x}
+               end
+             ) ==
+               dynamic(
+                 opt_union(
+                   tuple([atom([:one]), three]),
+                   tuple([atom([:two]), opt_negation(three)])
+                 )
+               )
+
+      # Refinements are only kept when all operands agree on the variable
+      assert typecheck!(
+               [x, y],
+               cond do
+                 is_integer(x) or is_boolean(y) -> {:one, x, y}
+                 true -> {:two, x, y}
+               end
+             ) ==
+               dynamic(
+                 opt_union(
+                   tuple([atom([:one]), term(), term()]),
+                   tuple([atom([:two]), opt_negation(integer()), opt_negation(boolean())])
+                 )
+               )
+
+      # And they are still threaded through the operands of and/&&
+      assert typecheck!(
+               [x, y],
+               cond do
+                 (is_integer(x) or is_boolean(x)) and is_atom(y) -> {:one, x, y}
+                 true -> {:two, x, y}
+               end
+             ) ==
+               dynamic(
+                 opt_union(
+                   tuple([atom([:one]), integer_or_boolean, atom()]),
+                   tuple([atom([:two]), term(), term()])
+                 )
+               )
+    end
+
     test "resets branches" do
       assert typecheck!(
                [x],

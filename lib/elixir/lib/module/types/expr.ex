@@ -381,50 +381,28 @@ defmodule Module.Types.Expr do
     end)
   end
 
-  def of_expr({:case, meta, [case_expr, [do: _clauses]]}, expected, _expr, stack, context)
+  # `left or right` (and friends) expand to nested cases. When the expected type
+  # may come from any of the operands, going through those cases pairwise would
+  # re-traverse the left-hand side once per operand, so we unpack them into a
+  # flat list and keep the union of their environments, as we do in guards.
+  def of_expr({:case, meta, [_, [do: _]]} = case_expr, expected, expr, stack, context)
       when stack.reverse_arrow in [:except_none, :include_none] do
-    version = Keyword.fetch!(meta, :version)
-    clauses = Map.fetch!(context.reverse_arrows, version)
-    original = context
+    case unpack_boolean_op(case_expr, meta[:type_check], expected) do
+      [_, _ | _] = operands ->
+        original = context
 
-    context =
-      clauses
-      |> Enum.reduce({0, []}, fn {_arg_type, body_type, _clause} = triplet, {counter, acc} ->
-        if disjoint?(body_type, expected) do
-          {counter + 1, acc}
-        else
-          {counter, [triplet | acc]}
-        end
-      end)
-      |> case do
-        # Nothing skipped, just return the context as is
-        {0, _} ->
-          context
+        {_, context} =
+          Of.with_conditional_vars(operands, nil, case_expr, stack, context, fn
+            operand, acc, context ->
+              {_, context} = of_expr(operand, expected, operand, stack, context)
+              {acc, context}
+          end)
 
-        # If there is a single clause, we assume it is always evaluated
-        # by doing reverse arrows and incorporating all variables into the context.
-        # We have to evaluate the head again but it might have been preferred
-        # if we could somehow merge a previously computed context.
-        {_, [{arg_type, _body_type, {:->, meta, [head, body]}}]} ->
-          {case_type, context} = of_expr(case_expr, arg_type, case_expr, stack, context)
+        dynamic_unless_static({expected, reset_warnings(context, original)}, stack)
 
-          {patterns, guards} = extract_head(head)
-          previous = Pattern.init_previous()
-          info = {{:case, meta, case_expr, case_type}, head}
-
-          {_, _, _, _, context} =
-            Pattern.of_head(patterns, guards, [case_type], previous, info, meta, stack, context)
-
-          {_, context} = of_expr(body, expected, body, stack, context)
-          reset_warnings(context, original)
-
-        {_, filtered} ->
-          case_expected = Enum.reduce(filtered, none(), &opt_union(elem(&1, 0), &2))
-          {_, context} = of_expr(case_expr, case_expected, case_expr, stack, context)
-          reset_warnings(context, original)
-      end
-
-    dynamic_unless_static({expected, context}, stack)
+      _ ->
+        of_reverse_arrow_case(case_expr, expected, expr, stack, context)
+    end
   end
 
   def of_expr({:case, meta, [case_expr, [do: clauses]]}, expected, _expr, stack, base_context) do
@@ -979,6 +957,108 @@ defmodule Module.Types.Expr do
     version = Keyword.fetch!(meta, :version)
     context = put_in(context.reverse_arrows[version], cache)
     {result, context}
+  end
+
+  # Returns the operands of a boolean operator whenever the expected type may
+  # be produced by any of them, `:error` otherwise. `or` short-circuits on a
+  # truthy value, so a truthy expected type may come from any operand, and
+  # `and` is its dual.
+  defp unpack_boolean_op(case_expr, {:case, op}, expected) when op in [:or, :and, :||, :&&] do
+    abort = if op in [:or, :||], do: @falsy, else: @truthy
+
+    if not empty?(expected) and disjoint?(expected, abort) do
+      unpack_boolean_op(case_expr, op)
+    else
+      :error
+    end
+  end
+
+  defp unpack_boolean_op(_case_expr, _type_check, _expected) do
+    :error
+  end
+
+  defp unpack_boolean_op({:case, meta, [left, [do: clauses]]} = case_expr, op) do
+    with {:case, ^op} <- meta[:type_check],
+         {:ok, right} <- boolean_op_right(op, clauses) do
+      unpack_boolean_op(left, op) ++ [right]
+    else
+      _ -> [case_expr]
+    end
+  end
+
+  defp unpack_boolean_op(operand, _op) do
+    [operand]
+  end
+
+  # `left or right` keeps `left` when it is true, so `right` is the false clause.
+  defp boolean_op_right(:or, clauses), do: boolean_op_literal_right(clauses, false)
+  defp boolean_op_right(:and, clauses), do: boolean_op_literal_right(clauses, true)
+  defp boolean_op_right(:||, [{:->, _, [_, right]} | _]), do: {:ok, right}
+  defp boolean_op_right(:||, _clauses), do: :error
+
+  defp boolean_op_right(:&&, clauses) do
+    case List.last(clauses) do
+      {:->, _, [_, right]} -> {:ok, right}
+      _ -> :error
+    end
+  end
+
+  defp boolean_op_literal_right(clauses, literal) do
+    Enum.find_value(clauses, :error, fn
+      {:->, _, [[^literal], right]} -> {:ok, right}
+      _ -> nil
+    end)
+  end
+
+  defp of_reverse_arrow_case(
+         {:case, meta, [case_expr, [do: _clauses]]},
+         expected,
+         _expr,
+         stack,
+         context
+       ) do
+    version = Keyword.fetch!(meta, :version)
+    clauses = Map.fetch!(context.reverse_arrows, version)
+    original = context
+
+    context =
+      clauses
+      |> Enum.reduce({0, []}, fn {_arg_type, body_type, _clause} = triplet, {counter, acc} ->
+        if disjoint?(body_type, expected) do
+          {counter + 1, acc}
+        else
+          {counter, [triplet | acc]}
+        end
+      end)
+      |> case do
+        # Nothing skipped, just return the context as is
+        {0, _} ->
+          context
+
+        # If there is a single clause, we assume it is always evaluated
+        # by doing reverse arrows and incorporating all variables into the context.
+        # We have to evaluate the head again but it might have been preferred
+        # if we could somehow merge a previously computed context.
+        {_, [{arg_type, _body_type, {:->, meta, [head, body]}}]} ->
+          {case_type, context} = of_expr(case_expr, arg_type, case_expr, stack, context)
+
+          {patterns, guards} = extract_head(head)
+          previous = Pattern.init_previous()
+          info = {{:case, meta, case_expr, case_type}, head}
+
+          {_, _, _, _, context} =
+            Pattern.of_head(patterns, guards, [case_type], previous, info, meta, stack, context)
+
+          {_, context} = of_expr(body, expected, body, stack, context)
+          reset_warnings(context, original)
+
+        {_, filtered} ->
+          case_expected = Enum.reduce(filtered, none(), &opt_union(elem(&1, 0), &2))
+          {_, context} = of_expr(case_expr, case_expected, case_expr, stack, context)
+          reset_warnings(context, original)
+      end
+
+    dynamic_unless_static({expected, context}, stack)
   end
 
   defp of_clauses(clauses, domain, expected, base_info, stack, context, acc) do
